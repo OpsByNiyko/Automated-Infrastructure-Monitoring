@@ -1,0 +1,255 @@
+name: Deploy Monitoring Infrastructure
+
+on:
+  workflow_dispatch:
+
+permissions:
+  id-token: write
+  contents: read
+
+concurrency:
+  group: monitoring-infrastructure
+  cancel-in-progress: false
+
+env:
+  TF_IN_AUTOMATION: "true"
+  TF_INPUT: "false"
+  AWS_REGION: ${{ vars.AWS_REGION }}
+
+jobs:
+  deploy:
+    name: Provision and Configure Infrastructure
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      # REPOSITORY INITIALIZATION
+
+      - name: Checkout Repository
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      # AWS AUTHENTICATION
+
+      - name: Configure AWS Credentials
+        uses: aws-actions/configure-aws-credentials@v6.3.3
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+          allowed-account-ids: ${{ vars.AWS_ACCOUNT_ID }}
+          role-session-name: deploy-${{ github.run_id }}
+
+      - name: Verify AWS Identity
+        run: aws sts get-caller-identity
+
+      # DEPENDENCY INSTALLATION
+
+      - name: Install Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.17.2"
+          terraform_wrapper: false
+
+      - name: Install Ansible
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ansible
+
+      - name: Verify Dependencies
+        run: |
+          terraform version
+          ansible --version
+          aws --version
+
+      # SSH CONFIGURATION
+
+      - name: Configure EC2 SSH Key
+        env:
+          EC2_SSH_PRIVATE_KEY: ${{ secrets.EC2_SSH_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+
+          mkdir -p "$HOME/.ssh"
+          chmod 700 "$HOME/.ssh"
+
+          printf '%s\n' "$EC2_SSH_PRIVATE_KEY" \
+            > "$HOME/.ssh/id_rsa"
+
+          chmod 600 "$HOME/.ssh/id_rsa"
+
+          ssh-keygen -y -f "$HOME/.ssh/id_rsa" \
+            > "$HOME/.ssh/id_rsa.pub"
+
+          chmod 644 "$HOME/.ssh/id_rsa.pub"
+
+          echo "TF_VAR_public_key_path=$HOME/.ssh/id_rsa.pub" \
+            >> "$GITHUB_ENV"
+
+      - name: Configure Runner SSH Access
+        run: |
+          set -euo pipefail
+
+          RUNNER_IP=$(curl -fsS \
+            --retry 3 \
+            https://checkip.amazonaws.com)
+
+          python3 -c \
+            'import ipaddress, sys; ipaddress.IPv4Address(sys.argv[1])' \
+            "$RUNNER_IP"
+
+          echo "TF_VAR_ssh_allowed_cidr=${RUNNER_IP}/32" \
+            >> "$GITHUB_ENV"
+
+          echo "TF_VAR_aws_region=$AWS_REGION" \
+            >> "$GITHUB_ENV"
+
+      # TERRAFORM PROVISIONING
+
+      - name: Initialize Terraform
+        working-directory: terraform
+        run: terraform init -input=false
+
+      - name: Validate Terraform
+        working-directory: terraform
+        run: terraform validate
+
+      - name: Generate Terraform Plan
+        working-directory: terraform
+        run: |
+          terraform plan \
+            -input=false \
+            -lock-timeout=120s \
+            -out=tfplan
+
+      - name: Apply Terraform Plan
+        working-directory: terraform
+        run: |
+          terraform apply \
+            -input=false \
+            -lock-timeout=120s \
+            tfplan
+
+      # EC2 INSTANCE MANAGEMENT
+
+      - name: Retrieve Instance ID
+        working-directory: terraform
+        run: |
+          INSTANCE_ID=$(terraform output -raw instance_id)
+
+          echo "INSTANCE_ID=$INSTANCE_ID" >> "$GITHUB_ENV"
+
+          echo "[SUCCESS] EC2 instance identified."
+
+      - name: Ensure EC2 Instance Is Running
+        run: |
+          set -euo pipefail
+
+          INSTANCE_STATE=$(aws ec2 describe-instances \
+            --instance-ids "$INSTANCE_ID" \
+            --query 'Reservations[0].Instances[0].State.Name' \
+            --output text)
+
+          case "$INSTANCE_STATE" in
+            stopped)
+              aws ec2 start-instances \
+                --instance-ids "$INSTANCE_ID"
+              ;;
+            stopping)
+              aws ec2 wait instance-stopped \
+                --instance-ids "$INSTANCE_ID"
+
+              aws ec2 start-instances \
+                --instance-ids "$INSTANCE_ID"
+              ;;
+            running|pending)
+              echo "[INFO] Instance is running or starting."
+              ;;
+            *)
+              echo "[ERROR] Unexpected state: $INSTANCE_STATE"
+              exit 1
+              ;;
+          esac
+
+          aws ec2 wait instance-running \
+            --instance-ids "$INSTANCE_ID"
+
+          aws ec2 wait instance-status-ok \
+            --instance-ids "$INSTANCE_ID"
+
+      - name: Retrieve Current Public IP
+        run: |
+          set -euo pipefail
+
+          PUBLIC_IP=$(aws ec2 describe-instances \
+            --instance-ids "$INSTANCE_ID" \
+            --query 'Reservations[0].Instances[0].PublicIpAddress' \
+            --output text)
+
+          python3 -c \
+            'import ipaddress, sys; ipaddress.IPv4Address(sys.argv[1])' \
+            "$PUBLIC_IP"
+
+          echo "PUBLIC_IP=$PUBLIC_IP" >> "$GITHUB_ENV"
+
+      # DYNAMIC ANSIBLE CONFIGURATION
+
+      - name: Generate Ansible Inventory
+        run: |
+          cat > ansible/inventory <<EOF
+          [monitoring]
+          ec2_monitoring ansible_host=$PUBLIC_IP
+
+          [monitoring:vars]
+          ansible_user=ubuntu
+          ansible_ssh_private_key_file=$HOME/.ssh/id_rsa
+          ansible_connection=ssh
+          EOF
+
+          echo "[SUCCESS] Dynamic inventory generated."
+
+      - name: Wait for Ansible Connectivity
+        working-directory: ansible
+        run: |
+          ansible monitoring \
+            -m ansible.builtin.wait_for_connection \
+            -a "timeout=300 connect_timeout=10 sleep=5"
+
+      # NETDATA DEPLOYMENT
+
+      - name: Install and Configure Netdata
+        run: bash netdata/setup.sh
+
+      - name: Verify Netdata Dashboard
+        run: bash netdata/test_dashboard.sh
+
+      # DEPLOYMENT SUMMARY
+
+      - name: Generate Deployment Summary
+        run: |
+          {
+            echo "## Infrastructure Deployment Successful"
+            echo ""
+            echo "| Component | Status |"
+            echo "|---|---|"
+            echo "| AWS Authentication | Successful |"
+            echo "| Terraform Provisioning | Successful |"
+            echo "| EC2 Instance | Running |"
+            echo "| Ansible Configuration | Successful |"
+            echo "| Netdata Installation | Successful |"
+            echo "| Dashboard Health Check | Passed |"
+            echo ""
+            echo "**Instance ID:** \`$INSTANCE_ID\`"
+            echo ""
+            echo "**AWS Region:** \`$AWS_REGION\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # RUNNER CLEANUP
+
+      - name: Remove Temporary Files
+        if: always()
+        run: |
+          rm -f "$HOME/.ssh/id_rsa"
+          rm -f "$HOME/.ssh/id_rsa.pub"
+          rm -f ansible/inventory
+          rm -f terraform/tfplan
