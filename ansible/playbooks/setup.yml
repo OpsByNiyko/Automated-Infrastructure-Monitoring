@@ -1,0 +1,60 @@
+---
+- name: Configure EC2 Monitoring Server
+  hosts: monitoring
+  become: true
+  gather_facts: true
+
+  tasks:
+
+    # Update Ubuntu package repositories.
+    - name: Update APT package cache
+      ansible.builtin.apt:
+        update_cache: true
+        cache_valid_time: 3600
+
+    # Install Netdata monitoring agent.
+    - name: Install Netdata
+      ansible.builtin.apt:
+        name: netdata
+        state: present
+
+    # Ensure Netdata starts automatically.
+    - name: Enable Netdata service
+      ansible.builtin.systemd:
+        name: netdata
+        enabled: true
+
+    # Start Netdata immediately.
+    - name: Start Netdata service
+      ansible.builtin.systemd:
+        name: netdata
+        state: started
+
+    # Wait for Netdata to become available.
+    - name: Wait for Netdata to listen on port 19999
+      ansible.builtin.wait_for:
+        host: 127.0.0.1
+        port: 19999
+        state: started
+        timeout: 60
+
+    # Verify the Netdata API responds successfully.
+    - name: Verify Netdata API
+      ansible.builtin.uri:
+        url: http://127.0.0.1:19999/api/v1/info
+        method: GET
+        status_code: 200
+        return_content: false
+      register: netdata_health
+      retries: 5
+      delay: 5
+      until: netdata_health.status == 200
+
+    # Display successful deployment information.
+    - name: Display Netdata installation status
+      ansible.builtin.debug:
+        msg:
+          - "Netdata installation completed successfully."
+          - "Monitoring service: Running"
+          - "Dashboard port: 19999"
+          - "API verification: HTTP {{ netdata_health.status }}"

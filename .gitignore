@@ -1,0 +1,25 @@
+# Terraform state
+*.tfstate
+*.tfstate.*
+*.backup
+
+# Terraform working directory
+.terraform/
+
+# Terraform plans
+*.tfplan
+tfplan
+
+# Sensitive configuration
+terraform.tfvars
+*.auto.tfvars
+
+# Local Terraform overrides
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json
+
+# Ansible
+ansible/inventory
+ansible/*.retry

@@ -1,0 +1,42 @@
+---
+- name: Cleanup Netdata Monitoring Server
+  hosts: monitoring
+  become: true
+  gather_facts: false
+
+  tasks:
+
+    # Stop Netdata before removing the package.
+    - name: Stop Netdata service
+      ansible.builtin.systemd:
+        name: netdata
+        state: stopped
+      failed_when: false
+
+    # Prevent Netdata from starting automatically.
+    - name: Disable Netdata service
+      ansible.builtin.systemd:
+        name: netdata
+        enabled: false
+      failed_when: false
+
+    # Remove Netdata package and configuration.
+    - name: Remove Netdata
+      ansible.builtin.apt:
+        name: netdata
+        state: absent
+        purge: true
+        update_cache: false
+
+    # Verify that Netdata port is no longer listening.
+    - name: Verify Netdata port is closed
+      ansible.builtin.wait_for:
+        host: 127.0.0.1
+        port: 19999
+        state: stopped
+        timeout: 30
+
+    # Confirm successful cleanup.
+    - name: Display cleanup status
+      ansible.builtin.debug:
+        msg: "Netdata successfully removed. Port 19999 is no longer listening."
