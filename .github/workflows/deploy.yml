@@ -67,24 +67,55 @@ jobs:
       - name: Configure EC2 SSH Key
         env:
           EC2_SSH_PRIVATE_KEY: ${{ secrets.EC2_SSH_PRIVATE_KEY }}
+          EC2_SSH_PASSPHRASE: ${{ secrets.EC2_SSH_PASSPHRASE }}
         run: |
           set -euo pipefail
 
+          # Prepare SSH directory.
           mkdir -p "$HOME/.ssh"
           chmod 700 "$HOME/.ssh"
 
+          # Reconstruct private key.
           printf '%s\n' "$EC2_SSH_PRIVATE_KEY" \
             > "$HOME/.ssh/id_rsa"
 
           chmod 600 "$HOME/.ssh/id_rsa"
 
-          ssh-keygen -y -f "$HOME/.ssh/id_rsa" \
-            > "$HOME/.ssh/id_rsa.pub"
+          # Initialize SSH agent.
+          eval "$(ssh-agent -s)"
+
+          # Create temporary passphrase helper.
+          ASKPASS_SCRIPT=$(mktemp)
+
+          trap 'rm -f "$ASKPASS_SCRIPT"' EXIT
+
+          cat > "$ASKPASS_SCRIPT" <<'EOF'
+          #!/bin/sh
+          printf '%s\n' "$EC2_SSH_PASSPHRASE"
+          EOF
+
+          chmod 700 "$ASKPASS_SCRIPT"
+
+          # Unlock and load the private key.
+          DISPLAY=:0 \
+          SSH_ASKPASS="$ASKPASS_SCRIPT" \
+          SSH_ASKPASS_REQUIRE=force \
+            ssh-add "$HOME/.ssh/id_rsa" < /dev/null
+
+          # Extract the public key from the agent.
+          ssh-add -L > "$HOME/.ssh/id_rsa.pub"
 
           chmod 644 "$HOME/.ssh/id_rsa.pub"
 
+          # Persist agent configuration across workflow steps.
+          echo "SSH_AUTH_SOCK=$SSH_AUTH_SOCK" >> "$GITHUB_ENV"
+          echo "SSH_AGENT_PID=$SSH_AGENT_PID" >> "$GITHUB_ENV"
+
+          # Configure Terraform public key path.
           echo "TF_VAR_public_key_path=$HOME/.ssh/id_rsa.pub" \
             >> "$GITHUB_ENV"
+
+          echo "[SUCCESS] SSH key configured and loaded."
 
       - name: Configure Runner SSH Access
         run: |
@@ -245,11 +276,19 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       # RUNNER CLEANUP
-
-      - name: Remove Temporary Files
+       - name: Remove Temporary Files
         if: always()
         run: |
+          # Terminate SSH agent.
+          if [[ -n "${SSH_AGENT_PID:-}" ]]; then
+            ssh-agent -k
+          fi
+
+          # Remove temporary files.
           rm -f "$HOME/.ssh/id_rsa"
           rm -f "$HOME/.ssh/id_rsa.pub"
           rm -f ansible/inventory
           rm -f terraform/tfplan
+
+          echo "[SUCCESS] Runner cleanup completed."
+
