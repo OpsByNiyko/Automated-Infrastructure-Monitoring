@@ -1,0 +1,69 @@
+---
+name: AWS OIDC Authentication Test
+
+on:
+  workflow_dispatch:
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  authenticate:
+    name: Verify AWS Authentication
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      # Exchange the GitHub OIDC token for temporary AWS credentials.
+      - name: Configure AWS Credentials
+        uses: aws-actions/configure-aws-credentials@v6.3.3
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+          allowed-account-ids: ${{ vars.AWS_ACCOUNT_ID }}
+          role-session-name: GitHubActions-OIDC-Test
+
+      # Verify the assumed IAM identity.
+      - name: Verify AWS Identity
+        run: |
+          echo "[INFO] Verifying AWS identity..."
+          aws sts get-caller-identity
+          echo "[SUCCESS] AWS authentication successful."
+
+      # Verify access to the Terraform remote state.
+      - name: Verify Terraform Backend Access
+        env:
+          TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
+        run: |
+          echo "[INFO] Checking S3 backend access..."
+
+          aws s3api head-object \
+            --bucket "$TF_STATE_BUCKET" \
+            --key simple-monitoring/terraform.tfstate \
+            --query '{Size:ContentLength,Encryption:ServerSideEncryption}'
+
+          echo "[SUCCESS] Terraform state is accessible."
+
+      # Verify EC2 read permissions.
+      - name: Verify EC2 Permissions
+        run: |
+          echo "[INFO] Checking EC2 API permissions..."
+
+          aws ec2 describe-instances \
+            --query 'Reservations[].Instances[].{
+              InstanceId:InstanceId,
+              State:State.Name,
+              Type:InstanceType
+            }' \
+            --output table
+
+          echo "[SUCCESS] EC2 read permissions verified."
+
+      - name: Authentication Summary
+        run: |
+          echo "AWS OIDC TEST COMPLETE"
+          echo "[SUCCESS] IAM role assumption"
+          echo "[SUCCESS] AWS authentication"
+          echo "[SUCCESS] S3 remote state access"
+          echo "[SUCCESS] EC2 read permissions"
