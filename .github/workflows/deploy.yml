@@ -276,12 +276,13 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       # RUNNER CLEANUP
-       - name: Remove Temporary Files
+
+      - name: Remove Temporary Files
         if: always()
         run: |
           # Terminate SSH agent.
           if [[ -n "${SSH_AGENT_PID:-}" ]]; then
-            ssh-agent -k
+            ssh-agent -k || true
           fi
 
           # Remove temporary files.
@@ -291,4 +292,3 @@ jobs:
           rm -f terraform/tfplan
 
           echo "[SUCCESS] Runner cleanup completed."
-
