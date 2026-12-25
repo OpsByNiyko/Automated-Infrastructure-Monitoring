@@ -65,28 +65,42 @@ jobs:
       # SSH CONFIGURATION
 
       - name: Configure EC2 SSH Key
+        timeout-minutes: 1
         env:
           EC2_SSH_PRIVATE_KEY: ${{ secrets.EC2_SSH_PRIVATE_KEY }}
           EC2_SSH_PASSPHRASE: ${{ secrets.EC2_SSH_PASSPHRASE }}
         run: |
           set -euo pipefail
 
+          # Validate required secrets.
+          if [[ -z "$EC2_SSH_PRIVATE_KEY" ]]; then
+            echo "[ERROR] SSH private key secret is empty."
+            exit 1
+          fi
+
+          if [[ -z "$EC2_SSH_PASSPHRASE" ]]; then
+            echo "[ERROR] SSH passphrase secret is empty."
+            exit 1
+          fi
+
           # Prepare SSH directory.
           mkdir -p "$HOME/.ssh"
           chmod 700 "$HOME/.ssh"
 
-          # Reconstruct private key.
           printf '%s\n' "$EC2_SSH_PRIVATE_KEY" \
             > "$HOME/.ssh/id_rsa"
 
           chmod 600 "$HOME/.ssh/id_rsa"
 
           # Initialize SSH agent.
+          echo "[INFO] Starting SSH agent..."
           eval "$(ssh-agent -s)"
+
+          echo "SSH_AUTH_SOCK=$SSH_AUTH_SOCK" >> "$GITHUB_ENV"
+          echo "SSH_AGENT_PID=$SSH_AGENT_PID" >> "$GITHUB_ENV"
 
           # Create temporary passphrase helper.
           ASKPASS_SCRIPT=$(mktemp)
-
           trap 'rm -f "$ASKPASS_SCRIPT"' EXIT
 
           cat > "$ASKPASS_SCRIPT" <<'EOF'
@@ -96,26 +110,29 @@ jobs:
 
           chmod 700 "$ASKPASS_SCRIPT"
 
-          # Unlock and load the private key.
-          DISPLAY=:0 \
-          SSH_ASKPASS="$ASKPASS_SCRIPT" \
-          SSH_ASKPASS_REQUIRE=force \
-            ssh-add "$HOME/.ssh/id_rsa" < /dev/null
+          # Unlock the key with a strict timeout.
+          echo "[INFO] Unlocking SSH private key..."
 
-          # Extract the public key from the agent.
+          if ! DISPLAY=:0 \
+            SSH_ASKPASS="$ASKPASS_SCRIPT" \
+            SSH_ASKPASS_REQUIRE=force \
+            timeout 10s ssh-add "$HOME/.ssh/id_rsa" < /dev/null; then
+              echo "[ERROR] Unable to unlock SSH private key."
+              echo "[ERROR] Verify the stored SSH passphrase."
+              exit 1
+          fi
+
+          # Verify the loaded identity.
+          ssh-add -l
+
+          # Extract public key.
           ssh-add -L > "$HOME/.ssh/id_rsa.pub"
-
           chmod 644 "$HOME/.ssh/id_rsa.pub"
 
-          # Persist agent configuration across workflow steps.
-          echo "SSH_AUTH_SOCK=$SSH_AUTH_SOCK" >> "$GITHUB_ENV"
-          echo "SSH_AGENT_PID=$SSH_AGENT_PID" >> "$GITHUB_ENV"
-
-          # Configure Terraform public key path.
           echo "TF_VAR_public_key_path=$HOME/.ssh/id_rsa.pub" \
             >> "$GITHUB_ENV"
 
-          echo "[SUCCESS] SSH key configured and loaded."
+          echo "[SUCCESS] SSH configuration completed."
 
       - name: Configure Runner SSH Access
         run: |
