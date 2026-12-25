@@ -1,0 +1,414 @@
+name: Destroy Monitoring Infrastructure
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirmation:
+        description: "Type DESTROY to confirm infrastructure removal"
+        required: true
+        type: string
+
+permissions:
+  id-token: write
+  contents: read
+
+concurrency:
+  group: monitoring-infrastructure
+  cancel-in-progress: false
+
+env:
+  TF_IN_AUTOMATION: "true"
+  TF_INPUT: "false"
+  AWS_REGION: ${{ vars.AWS_REGION }}
+
+jobs:
+  destroy:
+    name: Cleanup and Destroy Infrastructure
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      # DESTRUCTION CONFIRMATION
+
+      - name: Validate Destruction Confirmation
+        env:
+          CONFIRMATION: ${{ inputs.confirmation }}
+        run: |
+          if [[ "$CONFIRMATION" != "DESTROY" ]]; then
+            echo "[ERROR] Invalid destruction confirmation."
+            exit 1
+          fi
+
+          echo "[SUCCESS] Destruction authorized."
+
+      # REPOSITORY INITIALIZATION
+
+      - name: Checkout Repository
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      # AWS AUTHENTICATION
+
+      - name: Configure AWS Credentials
+        uses: aws-actions/configure-aws-credentials@v6.3.3
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+          allowed-account-ids: ${{ vars.AWS_ACCOUNT_ID }}
+          role-session-name: destroy-${{ github.run_id }}
+
+      - name: Verify AWS Identity
+        run: aws sts get-caller-identity
+
+      # DEPENDENCY INSTALLATION
+
+      - name: Install Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.17.2"
+          terraform_wrapper: false
+
+      - name: Install Ansible
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ansible
+
+      - name: Verify Dependencies
+        run: |
+          terraform version
+          ansible --version
+          aws --version
+
+      # SSH CONFIGURATION
+
+      - name: Configure EC2 SSH Key
+        timeout-minutes: 1
+        env:
+          EC2_SSH_PRIVATE_KEY: ${{ secrets.EC2_SSH_PRIVATE_KEY }}
+          EC2_SSH_PASSPHRASE: ${{ secrets.EC2_SSH_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+
+          if [[ -z "$EC2_SSH_PRIVATE_KEY" ]]; then
+            echo "[ERROR] SSH private key secret is empty."
+            exit 1
+          fi
+
+          if [[ -z "$EC2_SSH_PASSPHRASE" ]]; then
+            echo "[ERROR] SSH passphrase secret is empty."
+            exit 1
+          fi
+
+          mkdir -p "$HOME/.ssh"
+          chmod 700 "$HOME/.ssh"
+
+          printf '%s\n' "$EC2_SSH_PRIVATE_KEY" \
+            > "$HOME/.ssh/id_rsa"
+
+          chmod 600 "$HOME/.ssh/id_rsa"
+
+          eval "$(ssh-agent -s)"
+
+          echo "SSH_AUTH_SOCK=$SSH_AUTH_SOCK" >> "$GITHUB_ENV"
+          echo "SSH_AGENT_PID=$SSH_AGENT_PID" >> "$GITHUB_ENV"
+
+          ASKPASS_SCRIPT=$(mktemp)
+          trap 'rm -f "$ASKPASS_SCRIPT"' EXIT
+
+          cat > "$ASKPASS_SCRIPT" <<'EOF'
+          #!/bin/sh
+          printf '%s\n' "$EC2_SSH_PASSPHRASE"
+          EOF
+
+          chmod 700 "$ASKPASS_SCRIPT"
+
+          echo "[INFO] Unlocking SSH private key..."
+
+          if ! DISPLAY=:0 \
+            SSH_ASKPASS="$ASKPASS_SCRIPT" \
+            SSH_ASKPASS_REQUIRE=force \
+            timeout 10s ssh-add "$HOME/.ssh/id_rsa" < /dev/null; then
+              echo "[ERROR] Unable to unlock SSH private key."
+              exit 1
+          fi
+
+          ssh-add -l
+          ssh-add -L > "$HOME/.ssh/id_rsa.pub"
+
+          chmod 644 "$HOME/.ssh/id_rsa.pub"
+
+          echo "TF_VAR_public_key_path=$HOME/.ssh/id_rsa.pub" \
+            >> "$GITHUB_ENV"
+
+          echo "[SUCCESS] SSH configuration completed."
+
+      - name: Identify Runner Public IP
+        run: |
+          set -euo pipefail
+
+          RUNNER_IP=$(curl -fsS \
+            --retry 3 \
+            --max-time 10 \
+            https://checkip.amazonaws.com)
+
+          python3 -c \
+            'import ipaddress, sys; ipaddress.IPv4Address(sys.argv[1])' \
+            "$RUNNER_IP"
+
+          echo "RUNNER_CIDR=${RUNNER_IP}/32" >> "$GITHUB_ENV"
+          echo "TF_VAR_ssh_allowed_cidr=${RUNNER_IP}/32" >> "$GITHUB_ENV"
+          echo "TF_VAR_aws_region=$AWS_REGION" >> "$GITHUB_ENV"
+
+      # TERRAFORM INITIALIZATION
+
+      - name: Initialize Terraform
+        working-directory: terraform
+        run: terraform init -input=false
+
+      - name: Validate Terraform
+        working-directory: terraform
+        run: terraform validate
+
+      # INFRASTRUCTURE DISCOVERY
+
+      - name: Discover Existing Infrastructure
+        working-directory: terraform
+        run: |
+          set -euo pipefail
+
+          INSTANCE_ID=$(terraform output -raw instance_id)
+          SECURITY_GROUP_ID=$(terraform output -raw security_group_id)
+
+          echo "INSTANCE_ID=$INSTANCE_ID" >> "$GITHUB_ENV"
+          echo "SECURITY_GROUP_ID=$SECURITY_GROUP_ID" >> "$GITHUB_ENV"
+
+          echo "[SUCCESS] Existing infrastructure identified."
+
+      # TEMPORARY NETWORK ACCESS
+
+      - name: Authorize Temporary Runner SSH Access
+        run: |
+          set -euo pipefail
+
+          EXISTING_RULE=$(aws ec2 describe-security-group-rules \
+            --filters "Name=group-id,Values=$SECURITY_GROUP_ID" \
+            --query "SecurityGroupRules[?IsEgress==\`false\` && IpProtocol=='tcp' && FromPort==\`22\` && ToPort==\`22\` && CidrIpv4=='$RUNNER_CIDR'].SecurityGroupRuleId | [0]" \
+            --output text)
+
+          if [[ "$EXISTING_RULE" != "None" && -n "$EXISTING_RULE" ]]; then
+            echo "[INFO] Required SSH rule already exists."
+          else
+            RULE_ID=$(aws ec2 authorize-security-group-ingress \
+              --group-id "$SECURITY_GROUP_ID" \
+              --protocol tcp \
+              --port 22 \
+              --cidr "$RUNNER_CIDR" \
+              --query 'SecurityGroupRules[0].SecurityGroupRuleId' \
+              --output text)
+
+            echo "TEMPORARY_RULE_ID=$RULE_ID" >> "$GITHUB_ENV"
+
+            echo "[SUCCESS] Temporary SSH access authorized."
+          fi
+
+      # EC2 INSTANCE MANAGEMENT
+
+      - name: Ensure EC2 Instance Is Running
+        run: |
+          set -euo pipefail
+
+          INSTANCE_STATE=$(aws ec2 describe-instances \
+            --instance-ids "$INSTANCE_ID" \
+            --query 'Reservations[0].Instances[0].State.Name' \
+            --output text)
+
+          case "$INSTANCE_STATE" in
+            stopped)
+              aws ec2 start-instances \
+                --instance-ids "$INSTANCE_ID"
+              ;;
+            stopping)
+              aws ec2 wait instance-stopped \
+                --instance-ids "$INSTANCE_ID"
+
+              aws ec2 start-instances \
+                --instance-ids "$INSTANCE_ID"
+              ;;
+            running|pending)
+              echo "[INFO] Instance is running or starting."
+              ;;
+            *)
+              echo "[ERROR] Unexpected state: $INSTANCE_STATE"
+              exit 1
+              ;;
+          esac
+
+          aws ec2 wait instance-running \
+            --instance-ids "$INSTANCE_ID"
+
+          aws ec2 wait instance-status-ok \
+            --instance-ids "$INSTANCE_ID"
+
+      - name: Retrieve Current Public IP
+        run: |
+          set -euo pipefail
+
+          PUBLIC_IP=$(aws ec2 describe-instances \
+            --instance-ids "$INSTANCE_ID" \
+            --query 'Reservations[0].Instances[0].PublicIpAddress' \
+            --output text)
+
+          python3 -c \
+            'import ipaddress, sys; ipaddress.IPv4Address(sys.argv[1])' \
+            "$PUBLIC_IP"
+
+          echo "PUBLIC_IP=$PUBLIC_IP" >> "$GITHUB_ENV"
+
+      # DYNAMIC ANSIBLE CONFIGURATION
+
+      - name: Generate Ansible Inventory
+        run: |
+          cat > ansible/inventory <<EOF
+          [monitoring]
+          ec2_monitoring ansible_host=$PUBLIC_IP
+
+          [monitoring:vars]
+          ansible_user=ubuntu
+          ansible_ssh_private_key_file=$HOME/.ssh/id_rsa
+          ansible_connection=ssh
+          EOF
+
+          echo "[SUCCESS] Dynamic inventory generated."
+
+      - name: Wait for Ansible Connectivity
+        working-directory: ansible
+        run: |
+          ansible monitoring \
+            -m ansible.builtin.wait_for_connection \
+            -a "timeout=300 connect_timeout=10 sleep=5"
+
+      # NETDATA DECOMMISSIONING
+
+      - name: Remove Netdata
+        run: bash netdata/cleanup.sh
+
+      - name: Verify Netdata Port Is Closed
+        working-directory: ansible
+        run: |
+          ansible monitoring \
+            -m ansible.builtin.wait_for \
+            -a "host=127.0.0.1 port=19999 state=stopped timeout=30"
+
+          echo "[SUCCESS] Netdata port is closed."
+
+      - name: Verify Netdata Package Removal
+        working-directory: ansible
+        run: |
+          ansible monitoring \
+            -m ansible.builtin.shell \
+            -a "if dpkg -s netdata 2>/dev/null | grep -q 'Status: install ok installed'; then exit 1; else exit 0; fi"
+
+          echo "[SUCCESS] Netdata package is no longer installed."
+
+      # REVOKE TEMPORARY NETWORK ACCESS
+
+      - name: Revoke Temporary Runner SSH Access
+        if: ${{ always() && env.TEMPORARY_RULE_ID != '' }}
+        run: |
+          aws ec2 revoke-security-group-ingress \
+            --group-id "$SECURITY_GROUP_ID" \
+            --security-group-rule-ids "$TEMPORARY_RULE_ID"
+
+          echo "[SUCCESS] Temporary SSH access revoked."
+
+      # INFRASTRUCTURE DESTRUCTION
+
+      - name: Generate Terraform Destruction Plan
+        working-directory: terraform
+        run: |
+          terraform plan \
+            -destroy \
+            -input=false \
+            -lock-timeout=120s \
+            -out=destroy.tfplan
+
+      - name: Apply Terraform Destruction Plan
+        working-directory: terraform
+        run: |
+          terraform apply \
+            -input=false \
+            -lock-timeout=120s \
+            destroy.tfplan
+
+      # POST-DESTRUCTION VERIFICATION
+
+      - name: Verify EC2 Termination
+        run: |
+          aws ec2 wait instance-terminated \
+            --instance-ids "$INSTANCE_ID"
+
+          echo "[SUCCESS] EC2 instance terminated."
+
+      - name: Verify Terraform Managed Resources
+        working-directory: terraform
+        run: |
+          set -euo pipefail
+
+          terraform state list > "$RUNNER_TEMP/remaining-state.txt"
+
+          if grep -vE '^(data\.|$)' "$RUNNER_TEMP/remaining-state.txt"; then
+            echo "[ERROR] Managed resources remain in Terraform state."
+            exit 1
+          fi
+
+          echo "[SUCCESS] No managed resources remain in state."
+
+      - name: Verify Remote Backend Preservation
+        env:
+          TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
+        run: |
+          aws s3api head-bucket \
+            --bucket "$TF_STATE_BUCKET"
+
+          echo "[SUCCESS] Terraform remote backend preserved."
+
+      # DESTRUCTION SUMMARY
+
+      - name: Generate Destruction Summary
+        run: |
+          {
+            echo "## Infrastructure Destruction Successful"
+            echo ""
+            echo "| Component | Status |"
+            echo "|---|---|"
+            echo "| AWS Authentication | Successful |"
+            echo "| Netdata Cleanup | Successful |"
+            echo "| Netdata Port Verification | Passed |"
+            echo "| Netdata Package Removal | Verified |"
+            echo "| Terraform Destruction | Successful |"
+            echo "| EC2 Termination | Verified |"
+            echo "| Terraform Managed Resources | None Remaining |"
+            echo "| S3 Remote Backend | Preserved |"
+            echo ""
+            echo "**Instance ID:** \`$INSTANCE_ID\`"
+            echo ""
+            echo "**AWS Region:** \`$AWS_REGION\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # RUNNER CLEANUP
+
+      - name: Remove Temporary Files
+        if: always()
+        run: |
+          if [[ -n "${SSH_AGENT_PID:-}" ]]; then
+            ssh-agent -k || true
+          fi
+
+          rm -f "$HOME/.ssh/id_rsa"
+          rm -f "$HOME/.ssh/id_rsa.pub"
+          rm -f ansible/inventory
+          rm -f terraform/destroy.tfplan
+          rm -f "$RUNNER_TEMP/remaining-state.txt"
+
+          echo "[SUCCESS] Runner cleanup completed."
